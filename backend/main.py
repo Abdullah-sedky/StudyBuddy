@@ -1,14 +1,49 @@
+import logging
 import os
 import threading
 import uuid
+from contextlib import contextmanager
 import shutil
 import tempfile
 from fastapi import FastAPI, UploadFile, File, HTTPException
 from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import JSONResponse
+from groq import RateLimitError
 from pydantic import BaseModel
+import guardrails
+from guardrails import GuardrailError, RateLimiter, check_text
 from rag import build_chain, create_study_brain, generate_assessment, invoke_chain, load_file, release_store
 
+log = logging.getLogger("studybuddy")
 app = FastAPI()
+
+llm_limit = RateLimiter(guardrails.LLM_CALLS_PER_MINUTE, guardrails.LLM_CALLS_PER_MINUTE_PER_SESSION)
+upload_limit = RateLimiter(guardrails.UPLOADS_PER_MINUTE)
+
+
+@app.exception_handler(GuardrailError)
+def refuse(_, error: GuardrailError):
+    return JSONResponse(status_code=error.status, content={"detail": error.message})
+
+
+# The details go to the server log only: Groq's errors name the account, others show file paths.
+@app.exception_handler(RateLimitError)
+def llm_busy(_, error: RateLimitError):
+    log.warning("Groq rate limit: %s", error)
+    return JSONResponse(status_code=503, content={"detail": "The AI service is busy. Please try again in a minute."})
+
+
+@contextmanager
+def hide_errors(message: str):
+    """Log an unexpected error and show `message` instead. (A handler for Exception would run
+    outside the CORS middleware, so the browser would report "could not reach the server".)"""
+    try:
+        yield
+    except (HTTPException, GuardrailError, RateLimitError):
+        raise
+    except Exception:
+        log.exception(message)
+        raise HTTPException(status_code=500, detail=message)
 
 DEFAULT_ALLOWED_ORIGINS = [
     "http://localhost:5173",
@@ -120,6 +155,7 @@ class AskRequest(BaseModel):
 class AskResponse(BaseModel):
     answer: str
     session_id: str
+    notices: list[str] = []
 
 
 class AssessmentRequest(BaseModel):
@@ -142,11 +178,12 @@ def ask(request: AskRequest):
             status_code=400,
             detail="No documents uploaded yet. Please upload a file first."
         )
-    try:
-        answer = invoke_chain(chain, request.question, request.session_id)
-        return AskResponse(answer=answer, session_id=request.session_id)
-    except Exception as e:
-        raise HTTPException(status_code=500, detail=str(e))
+    question = check_text(request.question)
+    llm_limit.check(request.session_id)
+    with hide_errors("Could not answer this time. Please try again."):
+        answer, notices = invoke_chain(chain, question, request.session_id)
+    return AskResponse(answer=answer, session_id=request.session_id, notices=notices)
+
 
 upload_lock = threading.Lock()
 
@@ -162,6 +199,8 @@ def upload_file(file: UploadFile = File(...)):
     ext = os.path.splitext(name)[1].lower()
     if ext not in [".pdf", ".pptx"]:
         raise HTTPException(status_code=400, detail="Only PDF and PPTX files are allowed.")
+    guardrails.check_upload_size(file.size or 0)
+    upload_limit.check()
 
     os.makedirs("./data", exist_ok=True)
     with upload_lock, tempfile.TemporaryDirectory() as tmp:
@@ -169,18 +208,22 @@ def upload_file(file: UploadFile = File(...)):
         tmp_path = os.path.join(tmp, name)
         with open(tmp_path, "wb") as f:
             shutil.copyfileobj(file.file, f)
+        guardrails.check_unzipped_size(tmp_path)
         try:
-            load_file(tmp_path)
+            pages = len(load_file(tmp_path))
         except ValueError as e:
             raise HTTPException(status_code=422, detail=str(e))
+        if pages > guardrails.MAX_PAGES_PER_FILE:
+            raise GuardrailError(413, f"{name} has {pages} pages (limit: {guardrails.MAX_PAGES_PER_FILE}).")
+        library = [f for f in os.listdir("./data") if f.lower().endswith((".pdf", ".pptx"))]
+        if name not in library and len(library) >= guardrails.MAX_FILES:
+            raise GuardrailError(409, f"The library is full (limit: {guardrails.MAX_FILES} files).")
         shutil.move(tmp_path, os.path.join("./data", name))
 
         new_persist = _persist_dir_for_new_index()
-        try:
+        with hide_errors(f"Could not index {name}. Please try again."):
             new_retriever = create_study_brain("./data", persist_dir=new_persist)
             new_chain = build_chain(new_retriever)
-        except Exception as e:
-            raise HTTPException(status_code=500, detail=f"Failed to process file: {str(e)}")
         # Swap only once the new index works; the old one answers until then.
         old = retriever
         retriever, chain = new_retriever, new_chain
@@ -202,14 +245,14 @@ def create_assessment(request: AssessmentRequest):
     if kind not in ["mcq", "exam"]:
         raise HTTPException(status_code=400, detail="kind must be 'mcq' or 'exam'")
 
-    try:
+    topic = check_text(request.topic, "topic", required=False)
+    llm_limit.check(request.session_id)
+    with hide_errors("Could not make a quiz this time. Please try again."):
         payload = generate_assessment(
             retriever,
             assessment_type=kind,
             num_questions=request.num_questions,
-            topic=request.topic,
+            topic=topic,
         )
-        payload["session_id"] = request.session_id
-        return payload
-    except Exception as e:
-        raise HTTPException(status_code=500, detail=f"Failed to generate assessment: {str(e)}")
+    payload["session_id"] = request.session_id
+    return payload

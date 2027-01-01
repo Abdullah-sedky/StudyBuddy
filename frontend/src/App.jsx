@@ -250,6 +250,7 @@ export default function App() {
       setMessages(prev => [...prev, {
         role: "assistant",
         content: res.ok ? data.answer : (data.detail || "Something went wrong."),
+        notices: res.ok ? data.notices : [],
       }]);
     } catch {
       setMessages(prev => [...prev, {
@@ -582,6 +583,11 @@ export default function App() {
                   content={msg.content}
                   onZoomDiagram={setZoomedDiagramSvg}
                 />
+                {msg.notices?.map((notice) => (
+                  <p key={notice} className="mt-2 pt-2 border-t border-sand-200 text-xs text-sand-600">
+                    ⚠ {notice}
+                  </p>
+                ))}
               </div>
             </div>
           ))}

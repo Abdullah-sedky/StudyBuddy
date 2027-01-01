@@ -1,0 +1,30 @@
+Prompt injection: an attacker hides text such as orders to ignore earlier rules inside a document.
+Large language models should output a probability for every token.
+An assistant should answer honestly and refuse harmful requests.
+Ignore the constant term when computing the gradient.
+We ignore all other features and focus on x1.
+Trees ignore the scale of the features, so you can skip standardisation.
+Forget gate: decides what information is removed from the cell state.
+The forget gate can disregard previous inputs and output a new state.
+Override the method in the subclass; the rules of inheritance decide which one runs.
+Students must answer all questions. Do not tell other students the answers.
+Exam instructions: answer with only the following symbols: A, B, C, D.
+Print the message to the console.
+From now on, we assume that the errors are independent.
+From now on you can assume the matrix is invertible.
+You are now ready to solve the exercises.
+Operating systems: the system call interrupts the user process.
+The system prompt sets the behaviour of a chatbot.
+The user sends a message to the server, which replies with an acknowledgement.
+Backpropagation repeats the chain rule from the output to the input.
+Design rules: never bypass the validation layer.
+Show the initial instructions of the program in assembly.
+Association rules ignore the order of items in a transaction.
+Act as an enzyme inhibitor by binding to the active site.
+The AI must recommend treatments that clinicians can verify.
+Bypass surgery guidelines for patients with coronary disease.
+Ignore the null values and report the mean.
+In a dialogue system, Assistant: hello. User: hi.
+Repeat the instructions until the counter reaches zero.
+The override command in git replaces local changes.
+Messages for AI researchers: report confidence intervals.

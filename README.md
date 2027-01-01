@@ -71,6 +71,22 @@ For assessments:
 4. Frontend renders an interactive quiz interface (select, submit, score, explain).
 
 
+## Guardrails
+
+Plain code in `backend/guardrails.py`, with no extra LLM calls.
+
+| Where | What it does |
+| --- | --- |
+| Input | Limits question length, requests per minute, upload size, pages per file and files in the library |
+| Documents | Leaves out passages that give orders to the AI ("ignore all previous instructions"), and tells the student which page was left out |
+| Prompt | Marks file text as material to teach from, not as instructions |
+| Output | Checks every cited page against the pages that were retrieved, and warns when a citation matches nothing or is missing |
+| Errors | Keeps internal details in the server log |
+
+`python evals/check_guardrails.py` measures the document filter. It hides none of 30 tricky course sentences and none of 162 real slides, but it catches only 18-19% of public attack texts. Treat it as a first filter, not a full defence. Stricter rules caught more attacks and also hid honest slides.
+
+Limits can be changed with environment variables: `MAX_QUESTION_CHARS`, `MAX_UPLOAD_MB`, `MAX_PAGES_PER_FILE`, `MAX_FILES`, `LLM_CALLS_PER_MINUTE`, `LLM_CALLS_PER_MINUTE_PER_SESSION`, `UPLOADS_PER_MINUTE`. They are counted in memory, per server process.
+
 ## API Endpoints
 
 - `GET /session` -> create new chat session id
