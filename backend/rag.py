@@ -1,12 +1,8 @@
-import glob
 import os
 import json
 from dotenv import load_dotenv
 from langchain_groq import ChatGroq
-from langchain_community.document_loaders import (
-    PyPDFLoader,
-    DirectoryLoader,
-)
+from langchain_community.document_loaders import PyPDFLoader
 from langchain_text_splitters import RecursiveCharacterTextSplitter
 from langchain_huggingface import HuggingFaceEmbeddings
 from langchain_chroma import Chroma
@@ -17,13 +13,11 @@ from langchain_classic.chains.combine_documents import create_stuff_documents_ch
 from langchain_classic.chains import create_retrieval_chain
 from langchain_core.runnables.history import RunnableWithMessageHistory
 from langchain_community.chat_message_histories import ChatMessageHistory
-from ragas import evaluate
-from ragas.metrics import faithfulness, answer_relevancy, context_precision
-from ragas.llms import LangchainLLMWrapper
-from datasets import Dataset
 load_dotenv()
 
-llm = ChatGroq(model_name="llama-3.3-70b-versatile")
+# Hosted models get retired (Groq shut down llama-3.3-70b-versatile on 2026-08-16),
+# so the name is configuration, not code.
+llm = ChatGroq(model_name=os.getenv("GROQ_MODEL", "openai/gpt-oss-120b"))
 
 system_prompt = """
     You are a helpful university tutor.
@@ -31,7 +25,7 @@ system_prompt = """
     1. Try to answer the user's question using ONLY the provided Context.
     2. If the answer is not in the Context, you may use your general knowledge, but you MUST start your answer by saying: 'Note: I am answering this based on general knowledge.'
     3. At the end of every response, create a 'Resources' section.
-       - If you used the Context, list the document names (metadata source).
+       - If you used the Context, list each Source you used, with its page or slide number.
        - If you used general knowledge, list the specific external concepts or standard references you relied on.
 
     DIAGRAMS
@@ -66,8 +60,8 @@ prompt = ChatPromptTemplate.from_messages([
 
 #Include metadata, so it knows source of info
 document_prompt = PromptTemplate(
-    input_variables=["page_content", "source"],
-    template="Source File: {source}\nContent: {page_content}"
+    input_variables=["page_content", "citation"],
+    template="Source: {citation}\nContent: {page_content}"
 )
 
 #Memory
@@ -109,14 +103,12 @@ def _chart_to_lines(shape) -> list[str]:
         lines.append("Chart present")
 
     try:
-        categories = []
-        if chart.plots and chart.plots[0].categories:
-            categories = [_safe_text(c.label) for c in chart.plots[0].categories]
+        categories = [str(c).strip() for c in chart.plots[0].categories]
         for series in chart.series:
-            values = []
-            for idx, point in enumerate(series.points):
-                cat = categories[idx] if idx < len(categories) else f"item-{idx + 1}"
-                values.append(f"{cat}={point.value}")
+            values = [
+                f"{categories[i] if i < len(categories) else f'item-{i + 1}'}={value}"
+                for i, value in enumerate(series.values)
+            ]
             if values:
                 lines.append(f"Series '{series.name}': " + ", ".join(values))
     except Exception:
@@ -128,7 +120,8 @@ def _chart_to_lines(shape) -> list[str]:
 def _picture_to_lines(shape) -> list[str]:
     lines: list[str] = []
     name = _safe_text(getattr(shape, "name", ""))
-    alt_text = _safe_text(getattr(shape, "alternative_text", ""))
+    # python-pptx has no public alt-text property; it is the "descr" XML attribute.
+    alt_text = _safe_text(shape._element._nvXxPr.cNvPr.get("descr"))
     if name or alt_text:
         lines.append(
             "Image: "
@@ -193,115 +186,103 @@ class PptxTextLoader(BaseLoader):
             ) from e
 
         prs = Presentation(self.file_path)
-        parts: list[str] = []
+        source = os.path.abspath(self.file_path)
+        docs: list[Document] = []
         for idx, slide in enumerate(prs.slides, start=1):
             slide_lines = _text_from_slide(slide)
             if slide_lines:
-                parts.append(f"Slide {idx}:\n" + "\n".join(slide_lines))
-        text = "\n\n".join(parts).strip()
-        return [
-            Document(
-                page_content=text,
-                metadata={"source": os.path.abspath(self.file_path)},
-            )
-        ]
+                docs.append(
+                    Document(
+                        page_content="\n".join(slide_lines),
+                        metadata={"source": source, "page": idx},
+                    )
+                )
+        return docs
+
+
+def load_file(path: str) -> list[Document]:
+    """Load one PDF/PPTX as one Document per page or slide, each with a citation.
+
+    `page` is 1-based, matching what a PDF viewer or PowerPoint shows.
+    Raises ValueError if the file cannot be read or contains no text.
+    """
+    name = os.path.basename(path)
+    is_pptx = path.lower().endswith(".pptx")
+    try:
+        if is_pptx:
+            docs = PptxTextLoader(path).load()
+        else:
+            docs = PyPDFLoader(path).load()
+            for d in docs:
+                d.metadata["page"] = d.metadata["page"] + 1
+    except Exception as e:
+        raise ValueError(f"{name} could not be read: {e}") from e
+
+    docs = [d for d in docs if d.page_content.strip()]
+    if not docs:
+        raise ValueError(f"{name} has no extractable text (it may be scanned or image-only).")
+    unit = "slide" if is_pptx else "page"
+    for d in docs:
+        d.metadata["citation"] = f"{name}, {unit} {d.metadata['page']}"
+    return docs
+
+
+def load_folder(data_path: str) -> list[Document]:
+    """Load every PDF/PPTX. One unreadable file is skipped, not allowed to hide the rest."""
+    docs: list[Document] = []
+    errors: list[str] = []
+    for root, _, names in sorted(os.walk(data_path)):
+        for name in sorted(names):
+            if not name.lower().endswith((".pdf", ".pptx")):
+                continue
+            try:
+                docs.extend(load_file(os.path.join(root, name)))
+            except ValueError as e:
+                errors.append(str(e))
+                print(f"Skipped: {e}")
+    if not docs:
+        raise ValueError(" ".join(["No documents found in data folder.", *errors]))
+    return docs
 
 
 # create vector space
 
-current_vectorstore = None
-
-
-def release_study_brain():
-    """Best-effort close of the persisted Chroma client (helps unlock files on Windows)."""
-    global current_vectorstore
-    if current_vectorstore is None:
-        return
+def release_store(store: Chroma) -> None:
+    """Best-effort close of a replaced Chroma client (frees memory, unlocks files on Windows)."""
     try:
-        client = getattr(current_vectorstore, "_client", None)
-        if client is not None:
-            system = getattr(client, "_system", None)
-            if system is not None and hasattr(system, "stop"):
-                system.stop()
+        store._client._system.stop()
     except Exception as e:
         print(f"Chroma release (non-fatal): {e}")
-    current_vectorstore = None
 
 
 def create_study_brain(data_path="./data", persist_dir="./chroma_db"):
-    global current_vectorstore
-
-    release_study_brain()
-
     embeddings = HuggingFaceEmbeddings(model_name="all-MiniLM-L6-v2")
 
     if os.path.exists(persist_dir) and os.listdir(persist_dir):
         print("Loading existing vector store...")
-        current_vectorstore = Chroma(
+        vectorstore = Chroma(
             persist_directory=persist_dir,
             embedding_function=embeddings
         )
-        return current_vectorstore.as_retriever(search_kwargs={"k": 8})
+        first = vectorstore.get(limit=1)["metadatas"]
+        if first and "citation" in first[0]:
+            return vectorstore.as_retriever(search_kwargs={"k": 8})
+        print("Index was built by an older version, rebuilding...")
+        vectorstore.delete_collection()
 
-    loaders = [
-        DirectoryLoader(data_path, glob="**/*.pdf", loader_cls=PyPDFLoader, recursive=True),
-        DirectoryLoader(data_path, glob="**/*.pptx", loader_cls=PptxTextLoader, recursive=True),
-    ]
-
-    pptx_on_disk = glob.glob(
-        os.path.join(data_path, "**", "*.pptx"), recursive=True
-    )
-    pptx_on_disk += glob.glob(os.path.join(data_path, "*.pptx"), recursive=False)
-
-    docs: list[Document] = []
-    loader_errors: list[str] = []
-    for loader in loaders:
-        try:
-            docs.extend(loader.load())
-        except Exception as e:
-            msg = f"{type(loader).__name__}: {e}"
-            loader_errors.append(msg)
-            print(f"Loader failed: {msg}")
-
-    if not docs:
-        hint = ""
-        if loader_errors:
-            hint = " Errors: " + "; ".join(loader_errors)
-        raise ValueError("No documents found in data folder." + hint)
-
-    if pptx_on_disk:
-        pptx_sources = {
-            os.path.normcase(os.path.abspath(p)) for p in pptx_on_disk
-        }
-        indexed_pptx = {
-            os.path.normcase(os.path.abspath(str(d.metadata.get("source", ""))))
-            for d in docs
-            if str(d.metadata.get("source", "")).lower().endswith(".pptx")
-        }
-        missing = pptx_sources - indexed_pptx
-        if missing:
-            raise ValueError(
-                "PPTX files were not indexed (loader produced no documents for them): "
-                + ", ".join(sorted(missing))
-            )
-
-    print(f"Loaded {len(docs)} documents, building vector store...")
+    docs = load_folder(data_path)
+    print(f"Loaded {len(docs)} pages, building vector store...")
 
     splitter = RecursiveCharacterTextSplitter(chunk_size=1000, chunk_overlap=100)
     splits = splitter.split_documents(docs)
-    splits = [s for s in splits if s.page_content and s.page_content.strip()]
-    if not splits:
-        raise ValueError(
-            "No text could be extracted for search (files may be image-only or encrypted)."
-        )
 
-    current_vectorstore = Chroma.from_documents(
+    vectorstore = Chroma.from_documents(
         documents=splits,
         embedding=embeddings,
         persist_directory=persist_dir
     )
 
-    return current_vectorstore.as_retriever(search_kwargs={"k": 8})
+    return vectorstore.as_retriever(search_kwargs={"k": 8})
 
 # Chain Builder
 
@@ -318,83 +299,17 @@ def build_chain(retriever):
         get_session_history,
         input_messages_key="input",
         history_messages_key="chat_history",
+        output_messages_key="answer",   # without this, history is never saved
     )
 
 
 
-# Evaluation
-
-EVAL_LOG = "./eval_log.jsonl"   # one JSON object per line, appended after every response
- 
- 
-def evaluate_response(question: str, answer: str, contexts: list[str]) -> dict:
-   
-    dataset = Dataset.from_dict({
-        "question":  [question],
-        "answer":    [answer],
-        "contexts":  [contexts],    # list of lists, one inner list per question
-    })
- 
-    judge_llm = LangchainLLMWrapper(llm)   # reusing groq as the judge, obviously I'd rather use another llm but costs yk
- 
-    results = evaluate(
-        dataset=dataset,
-        metrics=[faithfulness, answer_relevancy, context_precision],
-        llm=judge_llm,
-    )
- 
-    return {
-        "faithfulness":      round(float(results["faithfulness"]),      3),
-        "answer_relevancy":  round(float(results["answer_relevancy"]),  3),
-        "context_precision": round(float(results["context_precision"]), 3),
-    }
- 
- 
-def _run_and_log_eval(question: str, answer: str, contexts: list[str]) -> None:
-    """
-    Runs evals and appends the result to eval_log.jsonl.
-    Designed to run in a background thread so it doesn't affect the main app.
-    """
-    try:
-        scores = evaluate_response(question, answer, contexts)
-        entry = {
-            "timestamp": datetime.utcnow().isoformat(),
-            "question":  question,
-            "answer":    answer,
-            "scores":    scores,
-        }
-        with open(EVAL_LOG, "a") as f:
-            f.write(json.dumps(entry) + "\n")
-        print(f"[EVAL] {scores}")   # visible in server logs
-    except Exception as e:
-        print(f"[EVAL ERROR] {e}") 
- 
- 
 def invoke_chain(chain, user_input: str, session_id: str) -> str:
-    """
-    Replace calling chain.invoke() directly.
-    Returns the answer string and fires off evals in the background.
-    """
     result = chain.invoke(
         {"input": user_input},
         config={"configurable": {"session_id": session_id}},
     )
- 
-    answer = result["answer"]
- 
-    # result["context"] is the list of Document objects retrieved by Chroma
-    # we extract just the text content for RAGAS
-    contexts = [doc.page_content for doc in result.get("context", [])]
- 
-    # fire evals in a background thread so the user gets their answer immediately
-    # daemon=True means the thread won't block the app from shutting down
-    threading.Thread(
-        target=_run_and_log_eval,
-        args=(user_input, answer, contexts),
-        daemon=True,
-    ).start()
- 
-    return answer
+    return result["answer"]
 
 
 # Creating assesments 
@@ -403,7 +318,7 @@ def _context_from_docs(docs: list[Document], max_chars: int = 12000) -> str:
     chunks: list[str] = []
     total = 0
     for d in docs:
-        source = str(d.metadata.get("source", "unknown"))
+        source = str(d.metadata.get("citation", "unknown"))
         text = (d.page_content or "").strip()
         if not text:
             continue
@@ -487,14 +402,15 @@ Context:
         options = q.get("options", [])
         if not isinstance(options, list) or len(options) < 4:
             continue
-        correct_index = q.get("correct_index", 0)
-        if not isinstance(correct_index, int) or correct_index < 0 or correct_index > 3:
-            correct_index = 0
+        # Never guess the answer key: a wrong key teaches the student something false.
+        correct_index = str(q.get("correct_index", "")).strip()
+        if correct_index not in {"0", "1", "2", "3"}:
+            continue
         normalized.append(
             {
                 "question": str(q.get("question", "")).strip(),
                 "options": [str(o).strip() for o in options[:4]],
-                "correct_index": correct_index,
+                "correct_index": int(correct_index),
                 "explanation": str(q.get("explanation", "")).strip(),
             }
         )
