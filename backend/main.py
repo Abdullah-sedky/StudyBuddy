@@ -1,11 +1,13 @@
-import gc
 import os
+import threading
 import uuid
 import shutil
+import tempfile
 from fastapi import FastAPI, UploadFile, File, HTTPException
 from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel
-from rag import build_chain, create_study_brain, release_study_brain, generate_assessment, invoke_chain 
+from rag import build_chain, create_study_brain, generate_assessment, invoke_chain, load_file, release_store
+
 app = FastAPI()
 
 DEFAULT_ALLOWED_ORIGINS = [
@@ -134,7 +136,7 @@ def new_session():
 
 
 @app.post("/ask", response_model=AskResponse)
-async def ask(request: AskRequest):
+def ask(request: AskRequest):
     if chain is None:
         raise HTTPException(
             status_code=400,
@@ -146,36 +148,51 @@ async def ask(request: AskRequest):
     except Exception as e:
         raise HTTPException(status_code=500, detail=str(e))
 
+upload_lock = threading.Lock()
+
+
+# Plain `def`, so FastAPI runs the slow parts in a worker thread. As `async def` they
+# blocked the event loop, freezing the API for everyone while one request ran.
 @app.post("/upload")
-async def upload_file(file: UploadFile = File(...)):
+def upload_file(file: UploadFile = File(...)):
     global chain, retriever
 
-    ext = os.path.splitext(file.filename)[1].lower()
+    # Keep only the file name: "../x.pdf" must not be able to leave ./data.
+    name = os.path.basename((file.filename or "").replace("\\", "/"))
+    ext = os.path.splitext(name)[1].lower()
     if ext not in [".pdf", ".pptx"]:
         raise HTTPException(status_code=400, detail="Only PDF and PPTX files are allowed.")
 
     os.makedirs("./data", exist_ok=True)
-    file_path = f"./data/{file.filename}"
-    with open(file_path, "wb") as f:
-        shutil.copyfileobj(file.file, f)
+    with upload_lock, tempfile.TemporaryDirectory() as tmp:
+        # Check the file before it joins ./data, so a bad one can't break later uploads.
+        tmp_path = os.path.join(tmp, name)
+        with open(tmp_path, "wb") as f:
+            shutil.copyfileobj(file.file, f)
+        try:
+            load_file(tmp_path)
+        except ValueError as e:
+            raise HTTPException(status_code=422, detail=str(e))
+        shutil.move(tmp_path, os.path.join("./data", name))
 
-    chain = None
-    gc.collect()
-    release_study_brain()
-
-    new_persist = _persist_dir_for_new_index()
-    try:
-        retriever = create_study_brain("./data", persist_dir=new_persist)
-        chain = build_chain(retriever)
+        new_persist = _persist_dir_for_new_index()
+        try:
+            new_retriever = create_study_brain("./data", persist_dir=new_persist)
+            new_chain = build_chain(new_retriever)
+        except Exception as e:
+            raise HTTPException(status_code=500, detail=f"Failed to process file: {str(e)}")
+        # Swap only once the new index works; the old one answers until then.
+        old = retriever
+        retriever, chain = new_retriever, new_chain
+        if old is not None:
+            release_store(old.vectorstore)
         _write_active_persist_dir(new_persist)
-    except Exception as e:
-        raise HTTPException(status_code=500, detail=f"Failed to process file: {str(e)}")
 
-    return {"message": f"{file.filename} uploaded and indexed successfully."}
+    return {"message": f"{name} uploaded and indexed successfully."}
 
 
 @app.post("/assessment")
-async def create_assessment(request: AssessmentRequest):
+def create_assessment(request: AssessmentRequest):
     if chain is None or retriever is None:
         raise HTTPException(
             status_code=400,
